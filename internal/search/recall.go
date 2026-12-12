@@ -630,6 +630,7 @@ func TermHitsLowered(low string, terms []string) int {
 		return 0
 	}
 	n := 0
+	folded, foldDone := "", false
 	for _, t := range terms {
 		if t == "" {
 			continue
@@ -643,6 +644,18 @@ func TermHitsLowered(low string, terms []string) int {
 		// Without that "индексация" matched inside "переиндексацию".
 		if stem := termStem(t); stem != "" && containsWord(low, stem) {
 			n++
+			continue
+		}
+		// The postings fold Traditional to Simplified, so 資料庫 ranks a
+		// session that says 资料库. Checking the surface text unfolded then
+		// rejected the session the ranking chose; fold both sides here too.
+		if cjkfold.HasCJK(t) {
+			if !foldDone {
+				folded, foldDone = cjkfold.String(low), true
+			}
+			if ft := cjkfold.String(t); (ft != t || folded != low) && containsWord(folded, ft) {
+				n++
+			}
 		}
 	}
 	return n
@@ -680,16 +693,25 @@ func containsWord(text, term string) bool {
 }
 
 func containsWordMatch(text, term string, whole, allowS, allowD bool) bool {
+	// Han, kana, Hangul and Thai are written without spaces, so a term in them
+	// has no word edge to find: 死锁 in 数据库出现死锁 sits between two letters
+	// and the whole-word rule read every Chinese term as absent from every
+	// Chinese message. The bigram index matches them as substrings, and so
+	// does this. For a term in a spaced script, an unspaced neighbour is a
+	// boundary: redis in 订单的redis连接 is a word of its own.
+	first, _ := utf8.DecodeRuneInString(term)
+	last, _ := utf8.DecodeLastRuneInString(term)
+	firstUnspaced, lastUnspaced := cjkfold.Unspaced(first), cjkfold.Unspaced(last)
 	for at := 0; ; {
 		i := strings.Index(text[at:], term)
 		if i < 0 {
 			return false
 		}
 		i += at
-		startsWord := !wordRuneBefore(text, i)
+		startsWord := firstUnspaced || !spacedWordRuneBefore(text, i)
 		after := i + len(term)
-		endsWord := !whole || !wordRuneAt(text, after) ||
-			(after < len(text) && ((allowS && text[after] == 's') || (allowD && text[after] == 'd')) && !wordRuneAt(text, after+1))
+		endsWord := !whole || lastUnspaced || !spacedWordRuneAt(text, after) ||
+			(after < len(text) && ((allowS && text[after] == 's') || (allowD && text[after] == 'd')) && !spacedWordRuneAt(text, after+1))
 		if startsWord && endsWord {
 			return true
 		}
@@ -723,22 +745,24 @@ func regularSingular(term string) (string, bool) {
 	return term[:n-1], true
 }
 
-// wordRuneBefore and wordRuneAt decode whole runes: indexing a byte lands in
-// the middle of a Cyrillic letter and reads it as punctuation.
-func wordRuneBefore(text string, i int) bool {
+// spacedWordRuneBefore and spacedWordRuneAt report whether the rune beside a
+// term's edge continues its word. They decode whole runes: indexing a byte
+// lands in the middle of a Cyrillic letter and reads it as punctuation. A rune
+// of an unspaced script is a boundary for a term in a spaced one.
+func spacedWordRuneBefore(text string, i int) bool {
 	if i <= 0 {
 		return false
 	}
 	r, _ := utf8.DecodeLastRuneInString(text[:i])
-	return isWordRune(r)
+	return isWordRune(r) && !cjkfold.Unspaced(r)
 }
 
-func wordRuneAt(text string, i int) bool {
+func spacedWordRuneAt(text string, i int) bool {
 	if i >= len(text) {
 		return false
 	}
 	r, _ := utf8.DecodeRuneInString(text[i:])
-	return isWordRune(r)
+	return isWordRune(r) && !cjkfold.Unspaced(r)
 }
 
 func isWordRune(r rune) bool {
